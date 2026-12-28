@@ -26,6 +26,14 @@ Parameters:
   --curriculum            Enable curriculum learning (increases step height over time).
   --lr_callback {pl,kl}   LR callback: 'pl' (PlateauLRCallback) or 'kl' (KLAdaptiveLRCallback, default).
   --no-domain-rand        Disable domain randomization (mass, friction, sensor noise).
+  --world-model           Enable the world-model architecture: an RNN dynamics model
+                          (GU) takes (s_t, a_t, h_{t-1}) and predicts s_{t+1} + h_t,
+                          the policy takes the extra input h_{t-1}, and training
+                          alternates world-model supervision with PPO updates.
+  --wm-hidden INT         World-model GRU hidden dimension (default 256).
+  --wm-lr FLOAT           World-model supervised learning rate (default 1e-3).
+  --wm-epochs INT         Supervised epochs per rollout (default 5).
+  --wm-chunk INT          Truncated-BPTT chunk length (default 64).
 
 Usage:
   uv run python train.py                                       # Fresh training (default 10000 iters)
@@ -64,6 +72,8 @@ from env.g1_env import G1Env
 from env_utils.mirrorwrapper import MirrorWrapper
 from rl.callbacks import CurriculumCallback, KLAdaptiveLRCallback, PlateauLRCallback
 from rl.policy import AsymmetricPolicy
+from rl.world_model import WorldModelVecWrapper
+from rl.world_model_callback import WorldModelCallback
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
 
@@ -77,16 +87,27 @@ LOG_DIR.mkdir(exist_ok=True)
 
 
 # Environment factory
-def make_env(enable_domain_rand: bool = True):
+def make_env(enable_domain_rand: bool = True, use_mirror: bool = True):
     env = G1Env(robot_xml_path=str(ROBOT_XML), enable_domain_randomization=enable_domain_rand)
-    env = MirrorWrapper(env, mirror_prob=0.5)
+    if use_mirror:
+        env = MirrorWrapper(env, mirror_prob=0.5)
     return Monitor(env)
 
 
-def create_vec_env(n_envs: int, norm_path: str = None, enable_domain_rand: bool = True):
-    """Create vectorized environment with VecNormalize. If norm_path is provided, load stats."""
+def create_vec_env(
+    n_envs: int,
+    norm_path: str = None,
+    enable_domain_rand: bool = True,
+    use_mirror: bool = True,
+    world_model: int | None = None,
+):
+    """Create vectorized environment with VecNormalize. If norm_path is provided, load stats.
+
+    When ``world_model`` is a positive int, a :class:`WorldModelVecWrapper` is
+    stacked on top (outside VecNormalize) with that hidden dimension.
+    """
     vec_env = make_vec_env(
-        lambda: make_env(enable_domain_rand),
+        lambda: make_env(enable_domain_rand, use_mirror),
         n_envs=n_envs,
         vec_env_cls=SubprocVecEnv,
         vec_env_kwargs={"start_method": "forkserver"} if sys.platform != "win32" else {},
@@ -103,6 +124,8 @@ def create_vec_env(n_envs: int, norm_path: str = None, enable_domain_rand: bool 
         vec_env = VecNormalize.load(str(norm_path), vec_env)
         vec_env.training = True  # Keep updating statistics during training
         print(f"Loaded VecNormalize stats from {norm_path}")
+    if world_model is not None:
+        vec_env = WorldModelVecWrapper(vec_env, hidden_dim=world_model)
     return vec_env
 
 
@@ -187,6 +210,20 @@ def parse_args():
         help="Disable domain randomization (mass, friction, sensor noise) during training",
     )
 
+    # World-model augmented architecture (RNN dynamics + RNN-conditioned policy).
+    parser.add_argument(
+        "--world-model",
+        action="store_true",
+        default=False,
+        help="Use the world-model architecture: an RNN dynamics model conditions the "
+        "policy on its hidden state, and training alternates supervised world-model "
+        "updates with RL policy updates.",
+    )
+    parser.add_argument("--wm-hidden", type=int, default=256, help="World-model RNN hidden dimension")
+    parser.add_argument("--wm-lr", type=float, default=1e-3, help="World-model Adam learning rate")
+    parser.add_argument("--wm-epochs", type=int, default=5, help="World-model supervised epochs per rollout")
+    parser.add_argument("--wm-chunk", type=int, default=64, help="Truncated-BPTT chunk length for the world model")
+
     return parser.parse_args()
 
 
@@ -198,6 +235,8 @@ def main():
         args.n_envs,
         args.norm,
         enable_domain_rand=not args.no_domain_rand,
+        use_mirror=not args.world_model,
+        world_model=args.wm_hidden if args.world_model else None,
     )
 
     # Steps per iteration (total across all envs).
@@ -242,7 +281,7 @@ def main():
 
     # Evaluation environment (must share same normalization as training)
     eval_env = make_vec_env(
-        lambda: make_env(enable_domain_rand=False),
+        lambda: make_env(enable_domain_rand=False, use_mirror=not args.world_model),
         n_envs=1,
         vec_env_cls=SubprocVecEnv,
         vec_env_kwargs={"start_method": "forkserver"} if sys.platform != "win32" else {},
@@ -263,6 +302,8 @@ def main():
             print(f"Loaded VecNormalize stats for evaluation from {norm_path}")
         else:
             raise FileNotFoundError(f"Normalization file not found: {norm_path}")
+    if args.world_model:
+        eval_env = WorldModelVecWrapper(eval_env, hidden_dim=args.wm_hidden)
 
     # Best model saving (EvalCallback)
     eval_freq_steps = args.eval_interval * args.n_steps
@@ -282,6 +323,24 @@ def main():
         f"evaluating every {args.eval_interval} iterations "
         f"(i.e., every {eval_freq_steps:,} timesteps)"
     )
+
+    # World-model supervision callback (alternates WM supervised update -> PPO update).
+    if args.world_model:
+        wm_callback = WorldModelCallback(
+            world_model=vec_env.world_model,
+            transitions_fn=vec_env.pop_transitions,
+            n_envs=args.n_envs,
+            lr=args.wm_lr,
+            epochs=args.wm_epochs,
+            chunk_len=args.wm_chunk,
+            sync_targets=[eval_env],
+            verbose=1,
+        )
+        callbacks.append(wm_callback)
+        print(
+            f"World model enabled (hidden={args.wm_hidden}, lr={args.wm_lr}, "
+            f"epochs={args.wm_epochs}, chunk={args.wm_chunk})"
+        )
 
     # Periodic model checkpoint (CheckpointCallback)
     save_freq = args.save_interval * args.n_steps
@@ -322,7 +381,7 @@ def main():
         train_timesteps = remaining_timesteps
         reset_num = False
     else:
-        if args.policy == "multi":
+        if args.policy == "multi" or args.world_model:
             policy = "MultiInputPolicy"
             policy_kwargs = dict(
                 net_arch=dict(pi=[256, 256], vf=[256, 256]),
@@ -381,7 +440,10 @@ def main():
         total_timesteps=train_timesteps,
         reset_num_timesteps=reset_num,  # False when resuming to keep timestep counting continuous
         callback=callbacks,
-        progress_bar=True,
+        # The world-model training loop keeps the progress bar disabled to avoid
+        # a tqdm/rich cleanup traceback on interpreter shutdown; other training
+        # modes keep the progress bar.
+        progress_bar=not args.world_model,
     )
 
     # Save final model (overwrite if resuming)
@@ -390,6 +452,10 @@ def main():
     vec_env.save(str(CHECKPOINT_DIR / "vec_normalize_final.pkl"))
     print(f"\nTraining completed! Final model saved to: {final_model_path}")
     print(f"Normalization parameters saved to: {CHECKPOINT_DIR / 'vec_normalize_final.pkl'}")
+    if args.world_model:
+        wm_path = CHECKPOINT_DIR / "world_model_final.pt"
+        torch.save(vec_env.world_model.state_dict(), str(wm_path))
+        print(f"World model saved to: {wm_path}")
 
 
 if __name__ == "__main__":

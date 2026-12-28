@@ -13,10 +13,25 @@ If no --mode is given, all modes are evaluated sequentially:
 --episodes means EPISODES PER MODE. With a single --mode it equals the total.
 The policy type is auto-detected from the model extension (.zip -> rl, .pt -> student).
 
+World model support
+-------------------
+Policies trained with ``train.py --world-model`` expect an extra ``h`` entry in
+the observation dict: the recurrent hidden state of the world model, computed
+from the (normalized) observation stream. To evaluate such a policy, pass the
+saved world model with ``--world-model PATH`` (an empty string uses the default
+``checkpoints/world_model_final.pt``). By default **no** world model is loaded,
+so regular (non-world-model) policies evaluate exactly as before. The world
+model is run inside the eval process on the exact same observation stream the
+policy sees, so the ``h`` fed to the policy matches what it was conditioned on
+during training.
+
 Parameters
 ----------
 --model PATH        Policy file (.zip for RL, .pt for student). Auto-detected if omitted.
 --norm PATH         VecNormalize statistics (.pkl). Auto-detected if omitted.
+--world-model PATH  World-model weights (.pt). Enables world-model evaluation.
+                    Pass an empty string ("") to use the default path.
+--wm-hidden N       World-model RNN hidden dimension (default 256). Must match training.
 --policy-type       auto | rl | student. 'auto' infers from the model extension.
 --mode NAME         Fixed mode. If omitted, all modes are swept in order.
 --episodes N        Episodes per mode (default 100).
@@ -53,6 +68,23 @@ uv run python eval.py \
     --model distill_dagger/student_best.pt \
     --norm pretrained_models/vec_normalize.pkl \
     --episodes 100
+
+# 5. World-model policy: render
+uv run python eval.py \
+    --model checkpoints/ppo_g1_final.zip \
+    --norm checkpoints/vec_normalize_final.pkl \
+    --world-model checkpoints/world_model_final.pt \
+    --wm-hidden 256 \
+    --mode FORWARD
+
+# 6. World-model policy: evaluate
+uv run python eval.py \
+    --eval \
+    --model checkpoints/ppo_g1_final.zip \
+    --norm checkpoints/vec_normalize_final.pkl \
+    --world-model checkpoints/world_model_final.pt \
+    --wm-hidden 256 \
+    --episodes 100
 """
 
 import argparse
@@ -77,6 +109,7 @@ from distill_dagger import HistoryWindow, StudentPolicy, extract_student_base  #
 from env.g1_env import G1Env  # noqa: E402
 from env.utils.step_sequence import WalkModes  # noqa: E402
 from env_utils.mirrorwrapper import MirrorWrapper  # noqa: E402
+from rl.world_model import WorldModelRNN, WorldModelVecWrapper  # noqa: E402
 
 ROBOT_XML = PROJECT_ROOT / "robot" / "g1_processed.xml"
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
@@ -203,7 +236,7 @@ class EvalWrapper(gym.Wrapper):
         return obs, reward, terminated, truncated, info
 
 
-def create_env(norm_path, mode, difficulty, env_max_steps):
+def create_env(norm_path, mode, difficulty, env_max_steps, world_model_fn=None):
     g1 = G1Env(robot_xml_path=str(ROBOT_XML))
     g1.enable_domain_randomization = False
     g1.obs_builder.training = False
@@ -212,12 +245,16 @@ def create_env(norm_path, mode, difficulty, env_max_steps):
     if mode is not None:
         g1.set_mode(getattr(WalkModes, mode))
 
-    mirror = MirrorWrapper(EvalWrapper(g1), mirror_prob=0.0)
-    vec_env = DummyVecEnv([lambda: mirror])
+    # Mirror the training environment: the world-model architecture is trained
+    # without the MirrorWrapper, so evaluation must not mirror either.
+    env = EvalWrapper(g1) if world_model_fn is not None else MirrorWrapper(EvalWrapper(g1), mirror_prob=0.0)
+    vec_env = DummyVecEnv([lambda: env])
     vec_env = VecNormalize.load(str(norm_path), vec_env)
     vec_env.training = False
     vec_env.norm_obs = True
     vec_env.norm_reward = False
+    if world_model_fn is not None:
+        vec_env = WorldModelVecWrapper(vec_env, hidden_dim=world_model_fn.hidden_dim, world_model=world_model_fn)
     return vec_env, g1
 
 
@@ -383,6 +420,15 @@ def main():
     parser.add_argument("--model", type=str, default=None, help="Model path (.zip for RL, .pt for student).")
     parser.add_argument("--norm", type=str, default=None, help="VecNormalize stats (.pkl). Auto-detected if omitted.")
     parser.add_argument(
+        "--world-model",
+        type=str,
+        default=None,
+        help="World-model weights (.pt) for policies trained with --world-model. "
+        "Not loaded by default; pass a path, or an empty string for the default "
+        "checkpoints/world_model_final.pt, to enable world-model evaluation.",
+    )
+    parser.add_argument("--wm-hidden", type=int, default=256, help="World-model RNN hidden dimension.")
+    parser.add_argument(
         "--policy-type",
         type=str,
         default="auto",
@@ -427,10 +473,30 @@ def main():
     if not ROBOT_XML.exists():
         raise FileNotFoundError(f"Robot XML not found: {ROBOT_XML}")
 
+    # Resolve world model (optional). By default no world model is loaded, so
+    # non-world-model policies evaluate exactly as before. Pass --world-model
+    # (a path, or an empty string for the default path) to enable it for
+    # policies trained with train.py --world-model.
+    world_model_path = None
+    if args.world_model is not None:
+        world_model_path = Path(args.world_model) if args.world_model else CHECKPOINT_DIR / "world_model_final.pt"
+    if world_model_path is not None and not world_model_path.exists():
+        raise FileNotFoundError(f"World-model file not found: {world_model_path}")
+
     if args.policy_type == "auto":
         ptype = "student" if str(model_path).endswith(".pt") else "rl"
     else:
         ptype = args.policy_type
+
+    # Load the world model (if any) for the eval process.
+    world_model_fn = None
+    if world_model_path is not None:
+        world_model_fn = WorldModelRNN(99, 12, args.wm_hidden)
+        world_model_fn.load_state_dict(torch.load(str(world_model_path), map_location="cpu"))
+        world_model_fn.eval()
+        print(f"[eval] world_model={world_model_path} | hidden={args.wm_hidden}")
+    else:
+        print("[eval] world_model=disabled")
 
     render = not args.eval
     device = args.device if (args.device == "cpu" or torch.cuda.is_available()) else "cpu"
@@ -449,7 +515,7 @@ def main():
     per_mode = {}
     for mode in modes:
         print(f"\n### Mode: {mode} ###")
-        vec_env, g1 = create_env(norm_path, mode, args.difficulty, args.env_max_steps)
+        vec_env, g1 = create_env(norm_path, mode, args.difficulty, args.env_max_steps, world_model_fn=world_model_fn)
 
         viewer = mujoco.viewer.launch_passive(g1.model, g1.data) if render else None
         results = run_episodes(adapter, vec_env, g1, args.episodes, args.max_steps, mode, viewer)
@@ -468,11 +534,14 @@ def main():
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         label = "teacher" if ptype == "rl" else "student"
+        if world_model_fn is not None:
+            label += "_wm"
         out_path = RESULTS_DIR / f"{label}__{stamp}.json"
 
         payload = {
             "model_path": str(Path(model_path).resolve()),
             "norm_path": str(Path(norm_path).resolve()),
+            "world_model_path": str(Path(world_model_path).resolve()) if world_model_path is not None else None,
             "policy_type": ptype,
             "label": label,
             "modes": modes,

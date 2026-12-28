@@ -120,6 +120,82 @@ a history window to partially compensate for the missing privileged information.
 >
 > The Isaac Lab implementation is maintained in the `feature/migrate-to-isaaclab` branch.
 
+
+## 🧠 World Model
+The default controller is a pure MLP policy that maps the 99-dim
+observation directly to joint position offsets. We additionally provide an
+optional **world-model** architecture (inspired by *World Models*, Ha &
+Schmidhuber 2018): an RNN dynamics model is learned from the collected
+trajectories, and its recurrent hidden state `h` is fed back to the control
+policy.
+
+### Architecture
+
+- **World model `M` (RNN)**: a GRU that takes `(s_t, a_t, h_{t-1})` and predicts
+  the next state `ŝ_{t+1}` together with the new hidden state `h_t`.
+  `s_t` is the full 99-dim observation (`actor_obs` + `critic_obs`), `a_t` is
+  the 12-dim action.
+- **Control policy `C` (MLP)**: the baseline `MultiInputPolicy` (99-dim shared
+  observation), extended with the world-model hidden state `h_{t-1}` as an
+  additional input.
+
+### Training Loop
+
+Training alternates two phases on every rollout:
+
+1. **World-model supervision** — after each rollout, the world model is
+   updated on the collected `(s_t, a_t, s_{t+1})` transitions with a
+   next-state MSE loss (truncated BPTT).
+2. **Policy update** — PPO then updates the control policy while the world
+   model is frozen.
+
+The two phases repeat: supervise the world model → reinforce the policy →
+supervise → reinforce → ...
+
+> [!NOTE]
+> The world model runs on the normalized observation stream inside the
+> training process, so the hidden state `h` seen by the policy matches the
+> data used to train the world model. In this mode the `MirrorWrapper` is
+> disabled, because mirroring would break the meaning of the recurrent state.
+
+### Usage
+
+Start a world-model training run:
+
+```bash
+uv run python train.py --world-model \
+    --policy multi \
+    --no-domain-rand \
+    --iterations 300 --save_interval 100 --eval_interval 20 \
+    --wm-hidden 256 --wm-lr 1e-3 --wm-epochs 5 --wm-chunk 64
+```
+
+Evaluate the trained world-model policy (pass the world model so it can
+recompute the hidden state `h` the policy expects):
+
+```bash
+uv run python eval.py \
+    --eval \
+    --model checkpoints/ppo_g1_final.zip \
+    --norm checkpoints/vec_normalize_final.pkl \
+    --world-model checkpoints/world_model_final.pt \
+    --wm-hidden 256 \
+    --episodes 100
+```
+
+World-model specific options:
+
+| Option | Default | Description |
+|---|---|---|
+| `--world-model` | off | Enable the world-model architecture and alternating training loop |
+| `--wm-hidden` | `256` | GRU hidden dimension of the world model |
+| `--wm-lr` | `1e-3` | Learning rate for the world-model supervision |
+| `--wm-epochs` | `5` | Supervised epochs over each rollout's transitions |
+| `--wm-chunk` | `64` | Truncated-BPTT chunk length for the world model |
+
+The world-model weights are saved to `checkpoints/world_model_final.pt` when
+training finishes.
+
 ---
 
 ## 🏆 Results & Demo
@@ -516,6 +592,20 @@ python deploy/policy_node.py --config deploy/config.yaml --no-dryrun
 | **Network** | 2 × 512 hidden layers |
 | **LR callback** | `KLAdaptiveLRCallback`|
 | **Total timesteps** | 286,720,000 (10,000 iterations) |
+
+#### World Model Configuration
+
+| Parameter | Value |
+| :--- | :--- |
+| `--world-model` | enabled |
+| `--wm-hidden` | 256 |
+| `--wm-lr` | 1e-3 |
+| `--wm-epochs` | 5 |
+| `--wm-chunk` | 64 |
+| **World model** | GRU RNN: `(s_t, a_t, h_{t-1}) -> (s_{t+1}, h_t)`, next-state MSE loss |
+| **Policy input** | 99-dim observation + `h_{t-1}` |
+| **Training loop** | world-model supervision then PPO update, alternating per rollout |
+| **MirrorWrapper** | disabled in world-model mode |
 
 ### Gait Parameters
 ```bash
