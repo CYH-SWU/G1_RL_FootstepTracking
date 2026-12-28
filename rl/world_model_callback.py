@@ -16,7 +16,7 @@ reinforce policy -> repeat.
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+import torch.nn.functional as functional
 from stable_baselines3.common.callbacks import BaseCallback
 
 
@@ -110,7 +110,7 @@ class WorldModelCallback(BaseCallback):
                     reset_mask = done_t[:, t0 - 1] > 0
                     h[:, reset_mask] = 0.0
                 pred, h_new = self.world_model.forward_seq(x[:, t0:t1], h)
-                loss = F.mse_loss(pred, target[:, t0:t1])
+                loss = functional.mse_loss(pred, target[:, t0:t1])
                 self.optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.world_model.parameters(), self.grad_clip)
